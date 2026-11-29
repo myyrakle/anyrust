@@ -4,7 +4,6 @@
 
 use std::{
     any::TypeId,
-    borrow::BorrowMut,
     cell::{RefCell, UnsafeCell},
     collections::HashMap,
     fmt::{Debug, Display},
@@ -49,7 +48,7 @@ pub(crate) const _null: Null = Null {};
 
 /// function type
 pub struct Function {
-    f: Rc<dyn Fn(Any) -> Any>,
+    f: Rc<dyn Fn(Any, Any) -> Any>,
     args_count: usize,
 }
 
@@ -73,18 +72,51 @@ impl Clone for Function {
 }
 
 impl Function {
+    /// Creates a new function that receives the arguments as an array.
     pub fn new(f: impl Fn(Any) -> Any + 'static + Send + Sync, args_count: usize) -> Self {
+        Self {
+            f: Rc::new(move |_this, args| f(args)),
+            args_count,
+        }
+    }
+
+    /// Creates a new method that receives `this` and the arguments as an array.
+    ///
+    /// `this` is the object the method is invoked on. (See [`Any::invoke`])
+    pub fn new_method(
+        f: impl Fn(Any, Any) -> Any + 'static + Send + Sync,
+        args_count: usize,
+    ) -> Self {
         Self {
             f: Rc::new(f),
             args_count,
         }
     }
 
+    /// Calls the function. `this` is null.
     pub fn call(&self, args: Any) -> Any {
-        let mut rc = self.f.clone();
-        let borrowed = rc.borrow_mut();
+        self.call_with_this(null.clone(), args)
+    }
 
-        borrowed(args)
+    /// Calls the function with the specified `this`. (`Function.prototype.call`)
+    pub fn call_with_this(&self, this: Any, args: Any) -> Any {
+        (self.f)(this, args)
+    }
+
+    /// Returns a new function whose `this` is fixed to the specified value. (`Function.prototype.bind`)
+    pub fn bind(&self, this: impl Into<Any>) -> Self {
+        let f = self.f.clone();
+        let this = this.into();
+
+        Self {
+            f: Rc::new(move |_this, args| f(this.clone(), args)),
+            args_count: self.args_count,
+        }
+    }
+
+    /// Returns the number of declared arguments. (`Function.prototype.length`)
+    pub fn args_count(&self) -> usize {
+        self.args_count
     }
 
     pub fn composite(&self, other: Self) -> Self {
@@ -95,9 +127,9 @@ impl Function {
         let args_count = self.args_count;
 
         Self {
-            f: Rc::new(move |args| {
-                let result = f(args.clone());
-                other_f(params![result])
+            f: Rc::new(move |this, args| {
+                let result = f(this.clone(), args);
+                other_f(this, params![result])
             }),
             args_count,
         }
@@ -3224,6 +3256,164 @@ impl Any {
             Any::from(_null)
         }
     }
+
+    /// Calls the function with the specified `this`. (`Function.prototype.call`)
+    pub fn call_with_this(&self, this: impl Into<Any>, args: Any) -> Any {
+        if self.is_function() {
+            self.data.to_function().call_with_this(this.into(), args)
+        } else {
+            Any::from(_null)
+        }
+    }
+
+    /// Returns a new function whose `this` is fixed to the specified value. (`Function.prototype.bind`)
+    ///
+    /// Returns null if the value is not a function.
+    pub fn bind(&self, this: impl Into<Any>) -> Any {
+        if self.is_function() {
+            self.data.to_function().bind(this).into()
+        } else {
+            Any::from(_null)
+        }
+    }
+
+    /// Calls the method of the object, with the object itself as `this`. (`obj.method(...args)`)
+    ///
+    /// The method is looked up along the prototype chain.
+    /// Returns null if the value is not an object or the property is not a function.
+    /**
+    ```rust
+    use anyrust::*;
+
+    let mut counter = object!{ count: 0 };
+    counter["inc"] = method!(this => {
+        this["count"] += any(1);
+        this["count"].clone()
+    });
+
+    counter.invoke("inc", params![]);
+    counter.invoke("inc", params![]);
+    assert_eq!(counter["count"], any(2_i64));
+    ```
+    */
+    pub fn invoke(&self, key: impl Into<Any>, args: Any) -> Any {
+        if self.is_object() {
+            let method = self.data.to_object_ref().get(key);
+            method.call_with_this(self.clone(), args)
+        } else {
+            Any::from(_null)
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_this_for_any {
+    use super::*;
+    use crate as anyrust;
+
+    #[test]
+    fn test_invoke() {
+        let mut person = object! { name: "John" };
+        person["greet"] = method!(this, greeting => {
+            greeting + any(", ") + this["name"].clone()
+        });
+
+        assert_eq!(person.invoke("greet", params!["hello"]), any("hello, John"));
+        assert_eq!(person.invoke("none", params![]), Any::from(_null));
+        assert_eq!(person.invoke("name", params![]), Any::from(_null));
+        assert_eq!(any(1).invoke("greet", params![]), Any::from(_null));
+    }
+
+    #[test]
+    fn test_mutate_this() {
+        let mut counter = object! { count: 0 };
+        counter["inc"] = method!(this, n => {
+            this["count"] += n;
+            this["count"].clone()
+        });
+
+        assert_eq!(counter.invoke("inc", params![1]), any(1_i64));
+        assert_eq!(counter.invoke("inc", params![2]), any(3_i64));
+        assert_eq!(counter["count"], any(3_i64));
+    }
+
+    #[test]
+    fn test_add_property_in_method() {
+        let mut object = object! {};
+        object["init"] = method!(this => {
+            this["a"] = any(1);
+            this["b"] = any(2);
+            this["c"] = any(3);
+            Any::from(_null)
+        });
+
+        object.invoke("init", params![]);
+        assert_eq!(object.keys(), array!["init", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_method_in_prototype() {
+        let mut proto = object! {};
+        proto["get_name"] = method!(this => { this["name"].clone() });
+
+        let a = object! { name: "a" };
+        let b = object! { name: "b" };
+        a.set_prototype_of(proto.clone());
+        b.set_prototype_of(proto.clone());
+
+        // `this` is the receiver, not the prototype
+        assert_eq!(a.invoke("get_name", params![]), any("a"));
+        assert_eq!(b.invoke("get_name", params![]), any("b"));
+    }
+
+    #[test]
+    fn test_call_with_this() {
+        let get_x = method!(this => { this["x"].clone() });
+        let object = object! { x: 10 };
+
+        assert_eq!(get_x.call_with_this(object.clone(), params![]), any(10));
+        assert_eq!(get_x.call(params![]), Any::from(_null));
+    }
+
+    #[test]
+    fn test_bind() {
+        let get_x = method!(this => { this["x"].clone() });
+        let a = object! { x: "a" };
+        let b = object! { x: "b" };
+
+        let bound = get_x.bind(a);
+        assert_eq!(bound.call(params![]), any("a"));
+        // bound `this` cannot be overridden
+        assert_eq!(bound.call_with_this(b.clone(), params![]), any("a"));
+
+        let mut b = b;
+        b["get_x"] = bound;
+        assert_eq!(b.invoke("get_x", params![]), any("a"));
+    }
+
+    #[test]
+    fn test_function_ignores_this() {
+        let mut object = object! {};
+        object["add"] = function!(a, b => { a + b });
+
+        assert_eq!(object.invoke("add", params![1, 2]), any(3_i64));
+    }
+
+    #[test]
+    fn test_composite_keeps_this() {
+        let get_x = method!(this => { this["x"].clone() });
+        let double = function!(n => { n * any(2) });
+        let mut object = object! { x: 21 };
+        object["f"] = get_x >> double;
+
+        assert_eq!(object.invoke("f", params![]), any(42_i64));
+    }
+
+    #[test]
+    fn test_args_count() {
+        let f = method!(this, a, b => { a + b });
+        assert_eq!(f.to_function().args_count(), 2);
+    }
 }
 
 pub(crate) static I8: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i8>());
@@ -4880,6 +5070,55 @@ macro_rules! object {
             )*
 
             anyrust::Any::from(temp_object)
+        }
+    };
+}
+
+/// Create a new method
+///
+/// Same as `function!`, but the first identifier is bound to `this`,
+/// which is the object the method is invoked on. (See [`Any::invoke`])
+/// `this` is null when called with `call`.
+/**
+```rust
+use anyrust::*;
+
+let mut person = object!{ name: "John" };
+person["greet"] = method!(this, greeting => {
+    greeting + any(", ") + this["name"].clone()
+});
+
+assert_eq!(person.invoke("greet", params!["hello"]), any("hello, John"));
+```
+*/
+#[macro_export]
+macro_rules! method {
+    ($this:ident $(, $arg:ident)* => $body:block) => {
+        {
+            // for args_count
+            #[allow(unused_mut)]
+            let mut n = 0;
+
+            $(
+                #[allow(unused_variables)]
+                let $arg = 0;
+                n += 1;
+            )*
+
+            anyrust::Any::from(anyrust::Function::new_method(move |this, args| {
+                let _ = &args;
+                #[allow(unused_mut, unused_variables)]
+                let mut $this = this;
+                #[allow(unused_mut)]
+                let mut arg_index = 0;
+                $(
+                    #[allow(unused_mut)]
+                    let mut $arg = args[arg_index].clone();
+                    arg_index += 1;
+                )*
+                let _ = arg_index;
+                $body
+            }, n))
         }
     };
 }

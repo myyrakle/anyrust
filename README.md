@@ -87,6 +87,23 @@ Properties that are not found are looked up along the prototype chain.
     println!("{}", person["kind"]); // human
 ```
 
+Methods can be created with the `method!` macro. The first identifier is bound to `this`, which is the object the method is invoked on.
+```rust
+    let mut counter = object!{ count: 0 };
+    counter["inc"] = method!(this, n => {
+        this["count"] += n;
+        this["count"].clone()
+    });
+
+    counter.invoke("inc", params![1]);
+    counter.invoke("inc", params![2]);
+    println!("{}", counter["count"]); // 3
+
+    let get_count = counter["inc"].bind(counter.clone()); // fixed `this`
+    let other = object!{ count: 100 };
+    counter["inc"].call_with_this(other, params![1]); // explicit `this`
+```
+
 ## Function 
 
 Function types are provided through the `Function` type. You can easily create it with the `function!` macro.
