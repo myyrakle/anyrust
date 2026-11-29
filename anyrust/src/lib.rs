@@ -13,6 +13,7 @@ use std::{
         Shr, ShrAssign, Sub, SubAssign,
     },
     rc::Rc,
+    sync::LazyLock,
 };
 
 use dyn_clone::{clone_trait_object, DynClone};
@@ -2214,33 +2215,31 @@ impl Any {
     }
 }
 
-lazy_static::lazy_static! {
-    pub(crate) static ref I8: TypeId = TypeId::of::<i8>();
-    pub(crate) static ref I16: TypeId = TypeId::of::<i16>();
-    pub(crate) static ref I32: TypeId = TypeId::of::<i32>();
-    pub(crate) static ref I64: TypeId = TypeId::of::<i64>();
-    pub(crate) static ref ISIZE: TypeId = TypeId::of::<isize>();
-    pub(crate) static ref U8: TypeId = TypeId::of::<u8>();
-    pub(crate) static ref U16: TypeId = TypeId::of::<u16>();
-    pub(crate) static ref U32: TypeId = TypeId::of::<u32>();
-    pub(crate) static ref U64: TypeId = TypeId::of::<u64>();
-    pub(crate) static ref USIZE: TypeId = TypeId::of::<usize>();
-    pub(crate) static ref F32: TypeId = TypeId::of::<f32>();
-    pub(crate) static ref F64: TypeId = TypeId::of::<f64>();
-    pub(crate) static ref STRING: TypeId = TypeId::of::<String>();
-    pub(crate) static ref STR: TypeId = TypeId::of::<&str>();
-    pub(crate) static ref BOOL: TypeId = TypeId::of::<bool>();
-    pub(crate) static ref ARRAY: TypeId = TypeId::of::<Array>();
-    pub(crate) static ref MAP: TypeId = TypeId::of::<Map>();
-    pub(crate) static ref NULL: TypeId = TypeId::of::<Null>();
-    pub(crate) static ref FUNCTION: TypeId = TypeId::of::<Function>();
-    pub(crate) static ref PAIR: TypeId = TypeId::of::<Pair>();
+pub(crate) static I8: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i8>());
+pub(crate) static I16: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i16>());
+pub(crate) static I32: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i32>());
+pub(crate) static I64: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i64>());
+pub(crate) static ISIZE: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<isize>());
+pub(crate) static U8: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<u8>());
+pub(crate) static U16: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<u16>());
+pub(crate) static U32: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<u32>());
+pub(crate) static U64: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<u64>());
+pub(crate) static USIZE: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<usize>());
+pub(crate) static F32: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<f32>());
+pub(crate) static F64: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<f64>());
+pub(crate) static STRING: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<String>());
+pub(crate) static STR: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<&str>());
+pub(crate) static BOOL: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<bool>());
+pub(crate) static ARRAY: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Array>());
+pub(crate) static MAP: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Map>());
+pub(crate) static NULL: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Null>());
+pub(crate) static FUNCTION: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Function>());
+pub(crate) static PAIR: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Pair>());
 
-    /// value of Null type
-    pub static ref null: Any = Any::new(_null);
-    static ref EMPTY_ARRAY: Array = Array(vec![]);
-    static ref EMPTY_MAP: Map = Map(HashMap::new());
-}
+/// value of Null type
+pub static null: LazyLock<Any> = LazyLock::new(|| Any::new(_null));
+static EMPTY_ARRAY: LazyLock<Array> = LazyLock::new(|| Array(vec![]));
+static EMPTY_MAP: LazyLock<Map> = LazyLock::new(|| Map(HashMap::new()));
 
 impl Add for Any {
     type Output = Self;
