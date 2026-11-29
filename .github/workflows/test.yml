@@ -17,7 +17,7 @@ jobs:
         # 1.80: MSRV (std::sync::LazyLock)
         toolchain: [stable, "1.80"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@master
         with:
