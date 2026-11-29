@@ -9,8 +9,9 @@ use std::{
     fmt::{Debug, Display},
     hash::Hash,
     ops::{
-        Add, AddAssign, Div, DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Not, Shl, ShlAssign,
-        Shr, ShrAssign, Sub, SubAssign,
+        Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div,
+        DivAssign, Index, IndexMut, Mul, MulAssign, Neg, Not, Shl, ShlAssign, Shr, ShrAssign, Sub,
+        SubAssign,
     },
     rc::Rc,
     sync::LazyLock,
@@ -3506,6 +3507,171 @@ mod test_shl_for_any {
         let b = Any::new(2);
         a <<= b;
         assert_eq!(a, Any::new(4_i64));
+    }
+}
+
+impl BitAnd for Any {
+    type Output = Any;
+
+    fn bitand(self, other: Self) -> Self {
+        if self.type_id == *NULL || other.type_id == *NULL {
+            Any::new(_null)
+        } else {
+            let a = self.data.to_integer();
+            let b = other.data.to_integer();
+            Any::new(a & b)
+        }
+    }
+}
+
+impl BitAndAssign for Any {
+    fn bitand_assign(&mut self, other: Self) {
+        *self = self.clone() & other;
+    }
+}
+
+#[cfg(test)]
+mod test_bit_and_for_any {
+    use super::*;
+
+    #[test]
+    fn test_bit_and() {
+        let a = Any::new(12);
+        let b = Any::new(10);
+        assert_eq!(a & b, Any::new(8_i64));
+
+        let a = Any::new(5);
+        let b = Any::new(3);
+        assert_eq!(a & b, Any::new(1_i64));
+
+        let a = Any::new(7);
+        let b = Any::new(0);
+        assert_eq!(a & b, Any::new(0_i64));
+
+        let a = Any::new(true);
+        let b = Any::new(1);
+        assert_eq!(a & b, Any::new(1_i64 & 1_i64));
+
+        let a = Any::new(1);
+        assert_eq!(a & Any::from(_null), Any::new(_null));
+    }
+
+    #[test]
+    fn test_bit_and_assign() {
+        let mut a = Any::new(12);
+        let b = Any::new(10);
+        a &= b;
+        assert_eq!(a, Any::new(8_i64));
+    }
+}
+
+impl BitOr for Any {
+    type Output = Any;
+
+    fn bitor(self, other: Self) -> Self {
+        if self.type_id == *NULL || other.type_id == *NULL {
+            Any::new(_null)
+        } else {
+            let a = self.data.to_integer();
+            let b = other.data.to_integer();
+            Any::new(a | b)
+        }
+    }
+}
+
+impl BitOrAssign for Any {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = self.clone() | other;
+    }
+}
+
+#[cfg(test)]
+mod test_bit_or_for_any {
+    use super::*;
+
+    #[test]
+    fn test_bit_or() {
+        let a = Any::new(12);
+        let b = Any::new(10);
+        assert_eq!(a | b, Any::new(14_i64));
+
+        let a = Any::new(5);
+        let b = Any::new(3);
+        assert_eq!(a | b, Any::new(7_i64));
+
+        let a = Any::new(7);
+        let b = Any::new(0);
+        assert_eq!(a | b, Any::new(7_i64));
+
+        let a = Any::new(true);
+        let b = Any::new(1);
+        assert_eq!(a | b, Any::new(1_i64 | 1_i64));
+
+        let a = Any::new(1);
+        assert_eq!(a | Any::from(_null), Any::new(_null));
+    }
+
+    #[test]
+    fn test_bit_or_assign() {
+        let mut a = Any::new(12);
+        let b = Any::new(10);
+        a |= b;
+        assert_eq!(a, Any::new(14_i64));
+    }
+}
+
+impl BitXor for Any {
+    type Output = Any;
+
+    fn bitxor(self, other: Self) -> Self {
+        if self.type_id == *NULL || other.type_id == *NULL {
+            Any::new(_null)
+        } else {
+            let a = self.data.to_integer();
+            let b = other.data.to_integer();
+            Any::new(a ^ b)
+        }
+    }
+}
+
+impl BitXorAssign for Any {
+    fn bitxor_assign(&mut self, other: Self) {
+        *self = self.clone() ^ other;
+    }
+}
+
+#[cfg(test)]
+mod test_bit_xor_for_any {
+    use super::*;
+
+    #[test]
+    fn test_bit_xor() {
+        let a = Any::new(12);
+        let b = Any::new(10);
+        assert_eq!(a ^ b, Any::new(6_i64));
+
+        let a = Any::new(5);
+        let b = Any::new(3);
+        assert_eq!(a ^ b, Any::new(6_i64));
+
+        let a = Any::new(7);
+        let b = Any::new(7);
+        assert_eq!(a ^ b, Any::new(0_i64));
+
+        let a = Any::new(true);
+        let b = Any::new(1);
+        assert_eq!(a ^ b, Any::new(1_i64 ^ 1_i64));
+
+        let a = Any::new(1);
+        assert_eq!(a ^ Any::from(_null), Any::new(_null));
+    }
+
+    #[test]
+    fn test_bit_xor_assign() {
+        let mut a = Any::new(12);
+        let b = Any::new(10);
+        a ^= b;
+        assert_eq!(a, Any::new(6_i64));
     }
 }
 
