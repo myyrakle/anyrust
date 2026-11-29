@@ -1755,6 +1755,125 @@ impl Any {
     }
 }
 
+/// Implements the `typeof` operator of Javascript.
+impl Any {
+    /// Returns the type name of the value as a string, like Javascript's `typeof` operator.
+    ///
+    /// - integer, float => `"number"`
+    /// - string => `"string"`
+    /// - boolean => `"boolean"`
+    /// - function => `"function"`
+    /// - array, map, pair, null => `"object"`
+    ///
+    /// (`typeof` is a reserved keyword in Rust, so it is named `type_of`.)
+    /**
+    ```rust
+    use anyrust::*;
+
+    assert_eq!(any(1).type_of(), any("number"));
+    assert_eq!(any("foo").type_of(), any("string"));
+    assert_eq!(array![1, 2].type_of(), any("object"));
+    ```
+    */
+    pub fn type_of(&self) -> Any {
+        let type_name = if self.is_number() {
+            "number"
+        } else if self.is_string() {
+            "string"
+        } else if self.is_boolean() {
+            "boolean"
+        } else if self.is_function() {
+            "function"
+        } else {
+            "object"
+        };
+
+        Any::from(type_name)
+    }
+}
+
+#[cfg(test)]
+mod test_type_of_for_any {
+    use super::*;
+
+    #[test]
+    fn test_type_of() {
+        struct TestCase {
+            name: String,
+            value: Any,
+            result: Any,
+        }
+
+        let test_cases = vec![
+            TestCase {
+                name: "integer".to_string(),
+                value: Any::new(1),
+                result: Any::from("number"),
+            },
+            TestCase {
+                name: "unsigned integer".to_string(),
+                value: Any::new(1_u8),
+                result: Any::from("number"),
+            },
+            TestCase {
+                name: "float".to_string(),
+                value: Any::new(1.5),
+                result: Any::from("number"),
+            },
+            TestCase {
+                name: "NaN".to_string(),
+                value: Any::new(f64::NAN),
+                result: Any::from("number"),
+            },
+            TestCase {
+                name: "str".to_string(),
+                value: Any::new("foo"),
+                result: Any::from("string"),
+            },
+            TestCase {
+                name: "string".to_string(),
+                value: Any::new("foo".to_string()),
+                result: Any::from("string"),
+            },
+            TestCase {
+                name: "boolean".to_string(),
+                value: Any::new(true),
+                result: Any::from("boolean"),
+            },
+            TestCase {
+                name: "function".to_string(),
+                value: Any::from(Function::new(|_| Any::from(_null), 0)),
+                result: Any::from("function"),
+            },
+            TestCase {
+                name: "array".to_string(),
+                value: Any::from(Array::new()),
+                result: Any::from("object"),
+            },
+            TestCase {
+                name: "map".to_string(),
+                value: Any::from(Map::new()),
+                result: Any::from("object"),
+            },
+            TestCase {
+                name: "pair".to_string(),
+                value: Any::from(Pair::new(1, 2)),
+                result: Any::from("object"),
+            },
+            TestCase {
+                name: "null".to_string(),
+                value: Any::from(_null),
+                result: Any::from("object"),
+            },
+        ];
+
+        for test_case in test_cases {
+            let result = test_case.value.type_of();
+            assert_eq!(result, test_case.result, "TC: {}", test_case.name);
+        }
+    }
+}
+
 /// Implements type conversion functionality for primitive types.
 impl Any {
     /// Converts the type to an integer.
