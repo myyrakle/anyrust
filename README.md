@@ -99,7 +99,8 @@ Methods can be created with the `method!` macro. The first identifier is bound t
     counter.invoke("inc", params![2]);
     println!("{}", counter["count"]); // 3
 
-    let get_count = counter["inc"].bind(counter.clone()); // fixed `this`
+    let inc = counter["inc"].bind(counter.clone()); // fixed `this`
+    inc.call(params![1]);
     let other = object!{ count: 100 };
     counter["inc"].call_with_this(other, params![1]); // explicit `this`
 ```
