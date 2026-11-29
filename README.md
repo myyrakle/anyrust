@@ -56,6 +56,37 @@ KV Map is supported through the `anyrust::Map` type. This is compatible with `Ha
     }
 ```
 
+## Object
+
+Javascript-like objects are supported through the `anyrust::Object` type. You can easily create it with the `object!` macro.
+Like Javascript, objects are shared by reference (`clone()` refers to the same object), property keys are strings, and insertion order is preserved.
+```rust
+    let mut person = object!{
+        name: "John Doe",
+        age: 30,
+    };
+    person["job"] = any("developer");
+    person["greet"] = function!(name => { any("hello, ") + name });
+
+    let mut alias = person.clone();
+    alias["age"] = any(31);
+    println!("{}", person["age"]); // 31
+
+    let copied = person.deep_clone(); // independent copy
+
+    println!("{}", person.keys()); // [name, age, job, greet]
+    println!("{}", person["greet"].call(params!["Tom"])); // hello, Tom
+```
+
+Properties that are not found are looked up along the prototype chain.
+```rust
+    let proto = object!{ kind: "human" };
+    let person = object!{ name: "John" };
+    person.set_prototype_of(proto);
+
+    println!("{}", person["kind"]); // human
+```
+
 ## Function 
 
 Function types are provided through the `Function` type. You can easily create it with the `function!` macro.
