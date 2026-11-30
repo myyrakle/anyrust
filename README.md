@@ -56,6 +56,55 @@ KV Map is supported through the `anyrust::Map` type. This is compatible with `Ha
     }
 ```
 
+## Object
+
+Javascript-like objects are supported through the `anyrust::Object` type. You can easily create it with the `object!` macro.
+Like Javascript, objects are shared by reference (`clone()` refers to the same object), property keys are strings, and insertion order is preserved.
+```rust
+    let mut person = object!{
+        name: "John Doe",
+        age: 30,
+    };
+    person["job"] = any("developer");
+    person["greet"] = function!(name => { any("hello, ") + name });
+
+    let mut alias = person.clone();
+    alias["age"] = any(31);
+    println!("{}", person["age"]); // 31
+
+    let copied = person.deep_clone(); // independent copy
+
+    println!("{}", person.keys()); // [name, age, job, greet]
+    println!("{}", person["greet"].call(params!["Tom"])); // hello, Tom
+```
+
+Properties that are not found are looked up along the prototype chain.
+```rust
+    let proto = object!{ kind: "human" };
+    let person = object!{ name: "John" };
+    person.set_prototype_of(proto);
+
+    println!("{}", person["kind"]); // human
+```
+
+Methods can be created with the `method!` macro. The first identifier is bound to `this`, which is the object the method is invoked on.
+```rust
+    let mut counter = object!{ count: 0 };
+    counter["inc"] = method!(this, n => {
+        this["count"] += n;
+        this["count"].clone()
+    });
+
+    counter.invoke("inc", params![1]);
+    counter.invoke("inc", params![2]);
+    println!("{}", counter["count"]); // 3
+
+    let inc = counter["inc"].bind(counter.clone()); // fixed `this`
+    inc.call(params![1]);
+    let other = object!{ count: 100 };
+    counter["inc"].call_with_this(other, params![1]); // explicit `this`
+```
+
 ## Function 
 
 Function types are provided through the `Function` type. You can easily create it with the `function!` macro.

@@ -4,7 +4,7 @@
 
 use std::{
     any::TypeId,
-    borrow::BorrowMut,
+    cell::{RefCell, UnsafeCell},
     collections::HashMap,
     fmt::{Debug, Display},
     hash::Hash,
@@ -48,7 +48,7 @@ pub(crate) const _null: Null = Null {};
 
 /// function type
 pub struct Function {
-    f: Rc<dyn Fn(Any) -> Any>,
+    f: Rc<dyn Fn(Any, Any) -> Any>,
     args_count: usize,
 }
 
@@ -72,18 +72,51 @@ impl Clone for Function {
 }
 
 impl Function {
+    /// Creates a new function that receives the arguments as an array.
     pub fn new(f: impl Fn(Any) -> Any + 'static + Send + Sync, args_count: usize) -> Self {
+        Self {
+            f: Rc::new(move |_this, args| f(args)),
+            args_count,
+        }
+    }
+
+    /// Creates a new method that receives `this` and the arguments as an array.
+    ///
+    /// `this` is the object the method is invoked on. (See [`Any::invoke`])
+    pub fn new_method(
+        f: impl Fn(Any, Any) -> Any + 'static + Send + Sync,
+        args_count: usize,
+    ) -> Self {
         Self {
             f: Rc::new(f),
             args_count,
         }
     }
 
+    /// Calls the function. `this` is null.
     pub fn call(&self, args: Any) -> Any {
-        let mut rc = self.f.clone();
-        let borrowed = rc.borrow_mut();
+        self.call_with_this(null.clone(), args)
+    }
 
-        borrowed(args)
+    /// Calls the function with the specified `this`. (`Function.prototype.call`)
+    pub fn call_with_this(&self, this: Any, args: Any) -> Any {
+        (self.f)(this, args)
+    }
+
+    /// Returns a new function whose `this` is fixed to the specified value. (`Function.prototype.bind`)
+    pub fn bind(&self, this: impl Into<Any>) -> Self {
+        let f = self.f.clone();
+        let this = this.into();
+
+        Self {
+            f: Rc::new(move |_this, args| f(this.clone(), args)),
+            args_count: self.args_count,
+        }
+    }
+
+    /// Returns the number of declared arguments. (`Function.prototype.length`)
+    pub fn args_count(&self) -> usize {
+        self.args_count
     }
 
     pub fn composite(&self, other: Self) -> Self {
@@ -94,9 +127,9 @@ impl Function {
         let args_count = self.args_count;
 
         Self {
-            f: Rc::new(move |args| {
-                let result = f(args.clone());
-                other_f(params![result])
+            f: Rc::new(move |this, args| {
+                let result = f(this.clone(), args);
+                other_f(this, params![result])
             }),
             args_count,
         }
@@ -436,13 +469,472 @@ mod test_map {
 
 /// castable trait
 pub trait AutoCast:
-    ToInteger + ToFloat + ToArray + ToMap + ToBoolean + ToStr + ToPair + ToFunction
+    ToInteger + ToFloat + ToArray + ToMap + ToBoolean + ToStr + ToPair + ToFunction + ToObject
 {
 }
 
-impl<T: ToInteger + ToFloat + ToArray + ToMap + ToBoolean + ToStr + ToPair + ToFunction> AutoCast
-    for T
+impl<
+        T: ToInteger
+            + ToFloat
+            + ToArray
+            + ToMap
+            + ToBoolean
+            + ToStr
+            + ToPair
+            + ToFunction
+            + ToObject,
+    > AutoCast for T
 {
+}
+
+/// Javascript-like object type
+///
+/// - **Reference semantics**: `clone()` copies only the handle, so every clone refers to the same object.
+///   Use [`Object::deep_clone`] to make an independent copy (like `structuredClone`).
+/// - Property keys are normalized to strings. (`obj[1]` and `obj["1"]` are the same property.)
+/// - Properties are kept in insertion order.
+/// - Properties that are not found on the object itself are looked up along the prototype chain.
+/// - Equality and hashing are based on reference identity, as in Javascript.
+///
+/// # Safety notes
+/// Internally, the object is shared through `Rc<UnsafeCell<...>>` so that properties can be
+/// assigned through an index expression (`obj["x"] = value`) even on a shared handle.
+/// Like [`Function`], it is meant to be used in a single thread.
+/// Do not keep a reference obtained by indexing (`&obj["x"]`) while the same property is
+/// deleted through another handle of the same object.
+/**
+```rust
+use anyrust::*;
+
+let mut person = object!{ name: "John", age: 20 };
+person["job"] = any("developer");
+
+let mut alias = person.clone();
+alias["age"] = any(21);
+
+assert_eq!(person["age"], any(21));
+assert_eq!(person.keys(), array!["name", "age", "job"]);
+```
+*/
+pub struct Object(Rc<UnsafeCell<ObjectInner>>);
+
+#[derive(Default)]
+struct ObjectInner {
+    entries: Vec<(String, Box<Any>)>,
+    indices: HashMap<String, usize>,
+    proto: Option<Object>,
+}
+
+unsafe impl Send for Object {}
+
+unsafe impl Sync for Object {}
+
+impl Clone for Object {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl Default for Object {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Debug for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_str())
+    }
+}
+
+impl PartialEq for Object {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+impl Eq for Object {}
+
+fn property_key(key: impl Into<Any>) -> String {
+    key.into().to_str()
+}
+
+impl Object {
+    /// Creates a new empty object.
+    pub fn new() -> Self {
+        Self(Rc::new(UnsafeCell::new(ObjectInner::default())))
+    }
+
+    /// Creates a new empty object with the specified prototype. (`Object.create(proto)`)
+    pub fn create(proto: Option<Object>) -> Self {
+        let object = Self::new();
+        object.inner_mut().proto = proto;
+        object
+    }
+
+    fn inner(&self) -> &ObjectInner {
+        unsafe { &*self.0.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn inner_mut(&self) -> &mut ObjectInner {
+        unsafe { &mut *self.0.get() }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const () {
+        self.0.get() as *const ()
+    }
+
+    /// Returns true if both handles refer to the same object.
+    pub fn ptr_eq(&self, other: &Object) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Sets an own property.
+    pub fn set(&self, key: impl Into<Any>, value: impl Into<Any>) {
+        let key = property_key(key);
+        let value = value.into();
+        let inner = self.inner_mut();
+
+        match inner.indices.get(&key) {
+            Some(&index) => *inner.entries[index].1 = value,
+            None => {
+                inner.indices.insert(key.clone(), inner.entries.len());
+                inner.entries.push((key, Box::new(value)));
+            }
+        }
+    }
+
+    /// Finds a property along the prototype chain.
+    pub(crate) fn get_ref(&self, key: &str) -> Option<&Any> {
+        let mut current = self;
+
+        loop {
+            let inner = current.inner();
+
+            if let Some(&index) = inner.indices.get(key) {
+                return Some(&inner.entries[index].1);
+            }
+
+            current = inner.proto.as_ref()?;
+        }
+    }
+
+    /// Returns a mutable reference to the own property.
+    /// If there is no own property, it is created with the value found in the prototype chain (or null).
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn get_own_mut_or_insert(&self, key: String) -> &mut Any {
+        if !self.inner().indices.contains_key(&key) {
+            let inherited = self.get_ref(&key).cloned().unwrap_or_else(|| null.clone());
+            self.set(key.clone(), inherited);
+        }
+
+        let inner = self.inner_mut();
+        let index = inner.indices[&key];
+        &mut inner.entries[index].1
+    }
+
+    /// Gets a property. If not found in the object itself, the prototype chain is searched.
+    /// Returns null if the property does not exist.
+    pub fn get(&self, key: impl Into<Any>) -> Any {
+        self.get_ref(&property_key(key))
+            .cloned()
+            .unwrap_or_else(|| null.clone())
+    }
+
+    /// Gets an own property, without searching the prototype chain.
+    pub fn get_own(&self, key: impl Into<Any>) -> Any {
+        let inner = self.inner();
+        inner
+            .indices
+            .get(&property_key(key))
+            .map(|&index| (*inner.entries[index].1).clone())
+            .unwrap_or_else(|| null.clone())
+    }
+
+    /// Returns true if the property exists in the object or its prototype chain. (`key in obj`)
+    pub fn has(&self, key: impl Into<Any>) -> bool {
+        self.get_ref(&property_key(key)).is_some()
+    }
+
+    /// Returns true if the object itself has the property. (`Object.hasOwn(obj, key)`)
+    pub fn has_own(&self, key: impl Into<Any>) -> bool {
+        self.inner().indices.contains_key(&property_key(key))
+    }
+
+    /// Deletes an own property and returns its value. Returns null if it does not exist.
+    pub fn delete(&self, key: impl Into<Any>) -> Any {
+        let key = property_key(key);
+        let inner = self.inner_mut();
+
+        match inner.indices.remove(&key) {
+            Some(index) => {
+                let (_, value) = inner.entries.remove(index);
+                for i in inner.indices.values_mut() {
+                    if *i > index {
+                        *i -= 1;
+                    }
+                }
+                *value
+            }
+            None => null.clone(),
+        }
+    }
+
+    pub(crate) fn own_entries(&self) -> Vec<(Any, Any)> {
+        self.inner()
+            .entries
+            .iter()
+            .map(|(key, value)| (Any::from(key.clone()), (**value).clone()))
+            .collect()
+    }
+
+    /// Returns an array of own property keys, in insertion order. (`Object.keys`)
+    pub fn keys(&self) -> Array {
+        self.own_entries()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Returns an array of own property values, in insertion order. (`Object.values`)
+    pub fn values(&self) -> Array {
+        self.own_entries()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Returns an array of own `[key, value]` arrays, in insertion order. (`Object.entries`)
+    pub fn entries(&self) -> Array {
+        self.own_entries()
+            .into_iter()
+            .map(|(key, value)| Any::from(Array::from(vec![key, value])))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Returns the number of own properties.
+    pub fn length(&self) -> usize {
+        self.inner().entries.len()
+    }
+
+    /// Returns true if the object has no own properties.
+    pub fn is_empty(&self) -> bool {
+        self.inner().entries.is_empty()
+    }
+
+    /// Returns the prototype of the object. (`Object.getPrototypeOf`)
+    pub fn get_prototype_of(&self) -> Option<Object> {
+        self.inner().proto.clone()
+    }
+
+    /// Sets the prototype of the object. (`Object.setPrototypeOf`)
+    ///
+    /// Returns false (and does nothing) if it would make a cyclic prototype chain.
+    pub fn set_prototype_of(&self, proto: Option<Object>) -> bool {
+        let mut current = proto.clone();
+        while let Some(object) = current {
+            if object.ptr_eq(self) {
+                return false;
+            }
+            current = object.get_prototype_of();
+        }
+
+        self.inner_mut().proto = proto;
+        true
+    }
+
+    /// Creates a deep copy of the object. (like `structuredClone`)
+    ///
+    /// Own properties are copied recursively, and circular references are preserved in the copy.
+    /// The prototype is shared, not copied.
+    pub fn deep_clone(&self) -> Object {
+        self.deep_clone_with(&mut HashMap::new())
+    }
+
+    fn deep_clone_with(&self, copied: &mut HashMap<*const (), Object>) -> Object {
+        if let Some(object) = copied.get(&self.as_ptr()) {
+            return object.clone();
+        }
+
+        let object = Object::create(self.get_prototype_of());
+        copied.insert(self.as_ptr(), object.clone());
+
+        for (key, value) in self.own_entries() {
+            object.set(key, deep_clone_any(&value, copied));
+        }
+
+        object
+    }
+}
+
+fn deep_clone_any(value: &Any, copied: &mut HashMap<*const (), Object>) -> Any {
+    if value.is_object() {
+        Any::from(value.data.to_object_ref().deep_clone_with(copied))
+    } else if value.is_array() {
+        let array = value.data.to_array_ref();
+        Any::from(Array::from(
+            array
+                .0
+                .iter()
+                .map(|e| deep_clone_any(e, copied))
+                .collect::<Vec<_>>(),
+        ))
+    } else if value.is_map() {
+        let map = value.data.to_map_ref();
+        Any::from(Map::from(
+            map.0
+                .iter()
+                .map(|(k, v)| (k.clone(), deep_clone_any(v, copied)))
+                .collect::<HashMap<_, _>>(),
+        ))
+    } else {
+        value.clone()
+    }
+}
+
+thread_local! {
+    static VISITING_OBJECTS: RefCell<Vec<*const ()>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+mod test_object {
+    use super::*;
+
+    #[test]
+    fn test_set_get() {
+        let object = Object::new();
+        object.set("name", "John");
+        object.set(1, 2);
+
+        assert_eq!(object.get("name"), Any::from("John"));
+        assert_eq!(object.get("1"), Any::new(2));
+        assert_eq!(object.get(1), Any::new(2));
+        assert_eq!(object.get("none"), Any::from(_null));
+    }
+
+    #[test]
+    fn test_reference_semantics() {
+        let a = Object::new();
+        let b = a.clone();
+        b.set("x", 1);
+
+        assert_eq!(a.get("x"), Any::new(1));
+        assert!(a.ptr_eq(&b));
+        assert_eq!(a, b);
+        assert_ne!(a, Object::new());
+    }
+
+    #[test]
+    fn test_insertion_order() {
+        let object = Object::new();
+        object.set("b", 1);
+        object.set("a", 2);
+        object.set("c", 3);
+        object.set("a", 4);
+
+        assert_eq!(object.keys(), Array::from(vec![any("b"), any("a"), any("c")]));
+        assert_eq!(object.values(), Array::from(vec![any(1), any(4), any(3)]));
+        assert_eq!(object.to_str(), "{b: 1, a: 4, c: 3}");
+    }
+
+    #[test]
+    fn test_delete() {
+        let object = Object::new();
+        object.set("a", 1);
+        object.set("b", 2);
+        object.set("c", 3);
+
+        assert_eq!(object.delete("b"), Any::new(2));
+        assert_eq!(object.delete("b"), Any::from(_null));
+        assert_eq!(object.keys(), Array::from(vec![any("a"), any("c")]));
+        assert_eq!(object.get("c"), Any::new(3));
+        assert_eq!(object.length(), 2);
+    }
+
+    #[test]
+    fn test_has() {
+        let proto = Object::new();
+        proto.set("inherited", 1);
+        let object = Object::create(Some(proto));
+        object.set("own", 2);
+
+        assert!(object.has("own"));
+        assert!(object.has("inherited"));
+        assert!(!object.has("none"));
+        assert!(object.has_own("own"));
+        assert!(!object.has_own("inherited"));
+    }
+
+    #[test]
+    fn test_prototype_chain() {
+        let grand = Object::new();
+        grand.set("a", "grand");
+        let parent = Object::create(Some(grand.clone()));
+        parent.set("b", "parent");
+        let child = Object::create(Some(parent.clone()));
+
+        assert_eq!(child.get("a"), Any::from("grand"));
+        assert_eq!(child.get("b"), Any::from("parent"));
+        assert_eq!(child.get_own("a"), Any::from(_null));
+
+        // shadowing
+        child.set("a", "child");
+        assert_eq!(child.get("a"), Any::from("child"));
+        assert_eq!(grand.get("a"), Any::from("grand"));
+
+        // prototype changes are visible
+        grand.set("c", 3);
+        assert_eq!(child.get("c"), Any::new(3));
+
+        assert!(child.get_prototype_of().unwrap().ptr_eq(&parent));
+    }
+
+    #[test]
+    fn test_cyclic_prototype() {
+        let a = Object::new();
+        let b = Object::create(Some(a.clone()));
+
+        assert!(!a.set_prototype_of(Some(b.clone())));
+        assert!(!a.set_prototype_of(Some(a.clone())));
+        assert!(a.get_prototype_of().is_none());
+        assert!(b.set_prototype_of(None));
+    }
+
+    #[test]
+    fn test_deep_clone() {
+        let inner = Object::new();
+        inner.set("x", 1);
+        let object = Object::new();
+        object.set("inner", inner.clone());
+        object.set("list", Array::from(vec![Any::from(inner.clone())]));
+        object.set("self", object.clone());
+
+        let copied = object.deep_clone();
+        assert!(!copied.ptr_eq(&object));
+
+        let copied_inner = copied.get("inner").to_object();
+        assert!(!copied_inner.ptr_eq(&inner));
+        copied_inner.set("x", 2);
+        assert_eq!(inner.get("x"), Any::new(1));
+
+        // the same object is copied once
+        assert!(copied.get("list")[0].to_object().ptr_eq(&copied_inner));
+        // circular references point to the copy
+        assert!(copied.get("self").to_object().ptr_eq(&copied));
+    }
+
+    #[test]
+    fn test_circular_to_str() {
+        let object = Object::new();
+        object.set("a", 1);
+        object.set("self", object.clone());
+
+        assert_eq!(object.to_str(), "{a: 1, self: [Circular]}");
+    }
 }
 
 /// Trait for casting: Defines how to convert when cast to an integer.
@@ -502,6 +994,17 @@ pub trait ToBoolean {
 pub trait ToFunction {
     fn to_function(&self) -> Function {
         Function::new(|_| Any::from(_null), 0)
+    }
+}
+
+/// Trait for casting: Defines how to convert when cast to an object.
+pub trait ToObject {
+    fn to_object(&self) -> Object {
+        Object::new()
+    }
+
+    fn to_object_ref(&self) -> &Object {
+        &EMPTY_OBJECT
     }
 }
 
@@ -617,6 +1120,8 @@ impl ToPair for Array {
 
 impl ToFunction for Array {}
 
+impl ToObject for Array {}
+
 // Pair 트레잇 구현
 impl From<(Any, Any)> for Pair {
     fn from(value: (Any, Any)) -> Self {
@@ -680,6 +1185,8 @@ impl ToPair for Pair {
 
 impl ToFunction for Pair {}
 
+impl ToObject for Pair {}
+
 // i8 트레잇 구현
 impl From<i8> for Any {
     fn from(value: i8) -> Self {
@@ -726,6 +1233,8 @@ impl ToBoolean for i8 {
 impl ToPair for i8 {}
 
 impl ToFunction for i8 {}
+
+impl ToObject for i8 {}
 // ---------------
 
 // i16 트레잇 구현
@@ -774,6 +1283,8 @@ impl ToBoolean for i16 {
 impl ToPair for i16 {}
 
 impl ToFunction for i16 {}
+
+impl ToObject for i16 {}
 // ---------------
 
 // i32 트레잇 구현
@@ -822,6 +1333,8 @@ impl ToBoolean for i32 {
 impl ToPair for i32 {}
 
 impl ToFunction for i32 {}
+
+impl ToObject for i32 {}
 // ---------------
 
 // i64 트레잇 구현
@@ -870,6 +1383,8 @@ impl ToBoolean for i64 {
 impl ToPair for i64 {}
 
 impl ToFunction for i64 {}
+
+impl ToObject for i64 {}
 // ---------------
 
 // isize 트레잇 구현
@@ -918,6 +1433,8 @@ impl ToBoolean for isize {
 impl ToPair for isize {}
 
 impl ToFunction for isize {}
+
+impl ToObject for isize {}
 // ---------------
 
 // u8 트레잇 구현
@@ -966,6 +1483,8 @@ impl ToBoolean for u8 {
 impl ToPair for u8 {}
 
 impl ToFunction for u8 {}
+
+impl ToObject for u8 {}
 // ---------------
 
 // u16 트레잇 구현
@@ -1014,6 +1533,8 @@ impl ToBoolean for u16 {
 impl ToPair for u16 {}
 
 impl ToFunction for u16 {}
+
+impl ToObject for u16 {}
 // ---------------
 
 // u32 트레잇 구현
@@ -1062,6 +1583,8 @@ impl ToBoolean for u32 {
 impl ToPair for u32 {}
 
 impl ToFunction for u32 {}
+
+impl ToObject for u32 {}
 // ---------------
 
 // u64 트레잇 구현
@@ -1110,6 +1633,8 @@ impl ToBoolean for u64 {
 impl ToPair for u64 {}
 
 impl ToFunction for u64 {}
+
+impl ToObject for u64 {}
 // ---------------
 
 // usize 트레잇 구현
@@ -1158,6 +1683,8 @@ impl ToBoolean for usize {
 impl ToPair for usize {}
 
 impl ToFunction for usize {}
+
+impl ToObject for usize {}
 // ---------------
 
 // f32 트레잇 구현
@@ -1206,6 +1733,8 @@ impl ToBoolean for f32 {
 impl ToPair for f32 {}
 
 impl ToFunction for f32 {}
+
+impl ToObject for f32 {}
 // ---------------
 
 // f64 트레잇 구현
@@ -1254,6 +1783,8 @@ impl ToBoolean for f64 {
 impl ToPair for f64 {}
 
 impl ToFunction for f64 {}
+
+impl ToObject for f64 {}
 // ---------------
 
 // 문자 트레잇 구현
@@ -1309,6 +1840,8 @@ impl ToBoolean for String {
 impl ToPair for String {}
 
 impl ToFunction for String {}
+
+impl ToObject for String {}
 // ---------------
 
 // 문자열 슬라이스 트레잇 구현
@@ -1357,6 +1890,8 @@ impl ToBoolean for &str {
 impl ToPair for &str {}
 
 impl ToFunction for &str {}
+
+impl ToObject for &str {}
 // ---------------
 
 // 불리언 트레잇 구현
@@ -1413,6 +1948,8 @@ impl ToBoolean for bool {
 impl ToPair for bool {}
 
 impl ToFunction for bool {}
+
+impl ToObject for bool {}
 // ---------------
 
 // Map 트레잇 구현
@@ -1509,6 +2046,106 @@ impl ToBoolean for Map {
 impl ToPair for Map {}
 
 impl ToFunction for Map {}
+
+impl ToObject for Map {
+    fn to_object(&self) -> Object {
+        let object = Object::new();
+        for (key, value) in self.0.iter() {
+            object.set(key.clone(), value.clone());
+        }
+        object
+    }
+}
+// ---------------
+
+// Object 트레잇 구현
+impl From<Object> for Any {
+    fn from(value: Object) -> Self {
+        Any::new(value)
+    }
+}
+
+impl Display for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_str())
+    }
+}
+
+impl ToInteger for Object {
+    fn to_integer(&self) -> i64 {
+        0_i64
+    }
+}
+
+impl ToStr for Object {
+    fn to_str(&self) -> String {
+        let ptr = self.as_ptr();
+
+        if VISITING_OBJECTS.with(|visiting| visiting.borrow().contains(&ptr)) {
+            return "[Circular]".to_string();
+        }
+
+        VISITING_OBJECTS.with(|visiting| visiting.borrow_mut().push(ptr));
+
+        let mut result = String::from("{");
+
+        for (i, (key, value)) in self.own_entries().iter().enumerate() {
+            if i > 0 {
+                result.push_str(", ");
+            }
+
+            result.push_str(&key.to_str());
+            result.push_str(": ");
+            result.push_str(&value.to_str());
+        }
+
+        result.push('}');
+
+        VISITING_OBJECTS.with(|visiting| {
+            visiting.borrow_mut().pop();
+        });
+
+        result
+    }
+}
+
+impl ToFloat for Object {
+    fn to_float(&self) -> f64 {
+        0 as f64
+    }
+}
+
+impl ToArray for Object {
+    fn to_array(&self) -> Array {
+        vec![Any::new(self.clone())].into()
+    }
+}
+
+impl ToMap for Object {
+    fn to_map(&self) -> Map {
+        Map::from(self.own_entries().into_iter().collect::<HashMap<_, _>>())
+    }
+}
+
+impl ToBoolean for Object {
+    fn to_boolean(&self) -> bool {
+        true
+    }
+}
+
+impl ToPair for Object {}
+
+impl ToFunction for Object {}
+
+impl ToObject for Object {
+    fn to_object(&self) -> Object {
+        self.clone()
+    }
+
+    fn to_object_ref(&self) -> &Object {
+        self
+    }
+}
 // ---------------
 
 // Null 트레잇 구현
@@ -1563,6 +2200,8 @@ impl Display for Null {
 impl ToPair for Null {}
 
 impl ToFunction for Null {}
+
+impl ToObject for Null {}
 // ---------------
 
 // Function 트레잇 구현
@@ -1616,6 +2255,8 @@ impl Display for Function {
 }
 
 impl ToPair for Function {}
+
+impl ToObject for Function {}
 
 impl ToFunction for Function {
     fn to_function(&self) -> Function {
@@ -1753,6 +2394,11 @@ impl Any {
     /// Returns true if the type is a pair.
     pub fn is_pair(&self) -> bool {
         self.type_id == *PAIR
+    }
+
+    /// Returns true if the type is an object.
+    pub fn is_object(&self) -> bool {
+        self.type_id == *OBJECT
     }
 }
 
@@ -1915,6 +2561,13 @@ impl Any {
     /// Converts the type to a function.
     pub fn to_function(&self) -> Function {
         self.data.to_function()
+    }
+
+    /// Converts the type to an object.
+    ///
+    /// If the value is an object, the returned handle refers to the same object.
+    pub fn to_object(&self) -> Object {
+        self.data.to_object()
     }
 }
 
@@ -2261,6 +2914,8 @@ impl Any {
     pub fn set(&mut self, key: impl Into<Any>, value: impl Into<Any>) {
         if self.is_map() {
             self.data.to_map_mut().0.insert(key.into(), value.into());
+        } else if self.is_object() {
+            self.data.to_object_ref().set(key, value);
         }
     }
 
@@ -2273,6 +2928,8 @@ impl Any {
                 .get(&key.into())
                 .cloned()
                 .unwrap_or_else(|| Any::from(_null))
+        } else if self.is_object() {
+            self.data.to_object_ref().get(key)
         } else {
             Any::from(_null)
         }
@@ -2286,9 +2943,275 @@ impl Any {
                 .0
                 .remove(&key.into())
                 .unwrap_or_else(|| Any::from(_null))
+        } else if self.is_object() {
+            self.data.to_object_ref().delete(key)
         } else {
             Any::from(_null)
         }
+    }
+}
+
+/// Implements basic behavior for Object objects.
+impl Any {
+    /// Returns an array of own keys. (`Object.keys`)
+    ///
+    /// For a map, returns its keys. For other types, returns an empty array.
+    pub fn keys(&self) -> Any {
+        if self.is_object() {
+            self.data.to_object_ref().keys().into()
+        } else if self.is_map() {
+            Array::from(self.data.to_map_ref().0.keys().cloned().collect::<Vec<_>>()).into()
+        } else {
+            Array::new().into()
+        }
+    }
+
+    /// Returns an array of own values. (`Object.values`)
+    ///
+    /// For a map, returns its values. For other types, returns an empty array.
+    pub fn values(&self) -> Any {
+        if self.is_object() {
+            self.data.to_object_ref().values().into()
+        } else if self.is_map() {
+            Array::from(self.data.to_map_ref().0.values().cloned().collect::<Vec<_>>()).into()
+        } else {
+            Array::new().into()
+        }
+    }
+
+    /// Returns an array of own `[key, value]` arrays. (`Object.entries`)
+    ///
+    /// For a map, returns its entries. For other types, returns an empty array.
+    pub fn entries(&self) -> Any {
+        if self.is_object() {
+            self.data.to_object_ref().entries().into()
+        } else if self.is_map() {
+            Array::from(
+                self.data
+                    .to_map_ref()
+                    .0
+                    .iter()
+                    .map(|(k, v)| Any::from(Array::from(vec![k.clone(), v.clone()])))
+                    .collect::<Vec<_>>(),
+            )
+            .into()
+        } else {
+            Array::new().into()
+        }
+    }
+
+    /// Returns true if the key exists. (`key in obj`)
+    ///
+    /// For an object, the prototype chain is also searched.
+    pub fn has(&self, key: impl Into<Any>) -> bool {
+        if self.is_object() {
+            self.data.to_object_ref().has(key)
+        } else if self.is_map() {
+            self.data.to_map_ref().0.contains_key(&key.into())
+        } else {
+            false
+        }
+    }
+
+    /// Returns true if the object itself has the key. (`Object.hasOwn`)
+    pub fn has_own(&self, key: impl Into<Any>) -> bool {
+        if self.is_object() {
+            self.data.to_object_ref().has_own(key)
+        } else {
+            self.has(key)
+        }
+    }
+
+    /// Returns the prototype of the object, or null. (`Object.getPrototypeOf`)
+    pub fn get_prototype_of(&self) -> Any {
+        if self.is_object() {
+            match self.data.to_object_ref().get_prototype_of() {
+                Some(proto) => proto.into(),
+                None => null.clone(),
+            }
+        } else {
+            null.clone()
+        }
+    }
+
+    /// Sets the prototype of the object. (`Object.setPrototypeOf`)
+    ///
+    /// `proto` must be an object or null.
+    /// Returns false if it is not applicable or would make a cyclic prototype chain.
+    pub fn set_prototype_of(&self, proto: impl Into<Any>) -> bool {
+        let proto = proto.into();
+
+        if !self.is_object() {
+            return false;
+        }
+
+        let proto = if proto.is_object() {
+            Some(proto.to_object())
+        } else if proto.is_null() {
+            None
+        } else {
+            return false;
+        };
+
+        self.data.to_object_ref().set_prototype_of(proto)
+    }
+
+    /// Creates a deep copy of the value. (like `structuredClone`)
+    ///
+    /// Objects are copied recursively instead of sharing the reference.
+    pub fn deep_clone(&self) -> Any {
+        deep_clone_any(self, &mut HashMap::new())
+    }
+}
+
+#[cfg(test)]
+mod test_object_for_any {
+    use super::*;
+    use crate as anyrust;
+
+    #[test]
+    fn test_object_macro() {
+        let a = object! { name: "John", age: 20 };
+        let b = object! { "name" => "John", 1 => 20 };
+        let empty = object! {};
+
+        assert!(a.is_object());
+        assert_eq!(a["name"], Any::from("John"));
+        assert_eq!(a["age"], Any::new(20));
+        assert_eq!(b[1], Any::new(20));
+        assert_eq!(b["1"], Any::new(20));
+        assert_eq!(empty.keys(), Any::from(Array::new()));
+        assert_eq!(a.type_of(), any("object"));
+    }
+
+    #[test]
+    fn test_indexer() {
+        let mut object = object! {};
+        object["a"] = any(1);
+        object[2] = any("two");
+
+        assert_eq!(object["a"], any(1));
+        assert_eq!(object["2"], any("two"));
+        assert_eq!(object["none"], Any::from(_null));
+
+        object["a"] += any(10);
+        assert_eq!(object["a"], any(11_i64));
+    }
+
+    #[test]
+    fn test_indexer_with_prototype() {
+        let proto = object! { count: 10 };
+        let mut object = Any::from(Object::create(Some(proto.to_object())));
+
+        assert_eq!(object["count"], any(10));
+
+        // assigning creates an own property, and does not change the prototype
+        object["count"] += any(1);
+        assert_eq!(object["count"], any(11_i64));
+        assert_eq!(proto["count"], any(10));
+        assert!(object.has_own("count"));
+    }
+
+    #[test]
+    fn test_reference_semantics() {
+        let a = object! { x: 1 };
+        let mut b = a.clone();
+        b["x"] = any(2);
+        b["y"] = any(3);
+
+        assert_eq!(a["x"], any(2));
+        assert_eq!(a["y"], any(3));
+        assert_eq!(a, b);
+        assert_ne!(a, object! { x: 2, y: 3 });
+
+        let mut c = a.deep_clone();
+        c["x"] = any(100);
+        assert_eq!(a["x"], any(2));
+    }
+
+    #[test]
+    fn test_nested() {
+        let mut object = object! { inner: object!{ value: 1 } };
+        object["inner"]["value"] = any(2);
+        object["inner"]["new"] = any(3);
+
+        assert_eq!(object["inner"]["value"], any(2));
+        assert_eq!(object["inner"]["new"], any(3));
+    }
+
+    #[test]
+    fn test_store_function() {
+        let mut object = object! {};
+        object["add"] = function!(a, b => { a + b });
+
+        assert_eq!(object["add"].call(params![1, 2]), any(3_i64));
+    }
+
+    #[test]
+    fn test_set_get_delete() {
+        let mut object = object! {};
+        object.set("a", 1);
+
+        assert_eq!(object.get("a"), any(1));
+        assert_eq!(object.delete("a"), any(1));
+        assert_eq!(object.get("a"), Any::from(_null));
+    }
+
+    #[test]
+    fn test_keys_values_entries() {
+        let object = object! { a: 1, b: 2 };
+
+        assert_eq!(object.keys(), array!["a", "b"]);
+        assert_eq!(object.values(), array![1, 2]);
+        assert_eq!(object.entries(), array![array!["a", 1], array!["b", 2]]);
+    }
+
+    #[test]
+    fn test_prototype() {
+        let proto = object! { greeting: "hello" };
+        let object = object! {};
+
+        assert!(object.get_prototype_of().is_null());
+        assert!(object.set_prototype_of(proto.clone()));
+        assert_eq!(object.get_prototype_of(), proto);
+        assert_eq!(object["greeting"], any("hello"));
+        assert!(object.has("greeting"));
+        assert!(!object.has_own("greeting"));
+
+        assert!(!proto.set_prototype_of(object.clone()));
+        assert!(!object.set_prototype_of(1));
+        assert!(object.set_prototype_of(Any::from(_null)));
+        assert!(!object.has("greeting"));
+    }
+
+    #[test]
+    fn test_iterate() {
+        let object = object! { a: 1, b: 2 };
+        let mut keys = vec![];
+
+        for entry in object {
+            keys.push(entry.to_pair().to_tuple().0);
+        }
+
+        assert_eq!(keys, vec![any("a"), any("b")]);
+    }
+
+    #[test]
+    fn test_hash_key() {
+        let a = object! {};
+        let b = object! {};
+        let mut map = map! {};
+        map[a.clone()] = any(1);
+        map[b.clone()] = any(2);
+
+        assert_eq!(map[a], any(1));
+        assert_eq!(map[b], any(2));
+    }
+
+    #[test]
+    fn test_display() {
+        let object = object! { name: "John", list: array![1, 2] };
+        assert_eq!(object.to_string(), "{name: John, list: [1, 2]}");
     }
 }
 
@@ -2333,6 +3256,164 @@ impl Any {
             Any::from(_null)
         }
     }
+
+    /// Calls the function with the specified `this`. (`Function.prototype.call`)
+    pub fn call_with_this(&self, this: impl Into<Any>, args: Any) -> Any {
+        if self.is_function() {
+            self.data.to_function().call_with_this(this.into(), args)
+        } else {
+            Any::from(_null)
+        }
+    }
+
+    /// Returns a new function whose `this` is fixed to the specified value. (`Function.prototype.bind`)
+    ///
+    /// Returns null if the value is not a function.
+    pub fn bind(&self, this: impl Into<Any>) -> Any {
+        if self.is_function() {
+            self.data.to_function().bind(this).into()
+        } else {
+            Any::from(_null)
+        }
+    }
+
+    /// Calls the method of the object, with the object itself as `this`. (`obj.method(...args)`)
+    ///
+    /// The method is looked up along the prototype chain.
+    /// Returns null if the value is not an object or the property is not a function.
+    /**
+    ```rust
+    use anyrust::*;
+
+    let mut counter = object!{ count: 0 };
+    counter["inc"] = method!(this => {
+        this["count"] += any(1);
+        this["count"].clone()
+    });
+
+    counter.invoke("inc", params![]);
+    counter.invoke("inc", params![]);
+    assert_eq!(counter["count"], any(2_i64));
+    ```
+    */
+    pub fn invoke(&self, key: impl Into<Any>, args: Any) -> Any {
+        if self.is_object() {
+            let method = self.data.to_object_ref().get(key);
+            method.call_with_this(self.clone(), args)
+        } else {
+            Any::from(_null)
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_this_for_any {
+    use super::*;
+    use crate as anyrust;
+
+    #[test]
+    fn test_invoke() {
+        let mut person = object! { name: "John" };
+        person["greet"] = method!(this, greeting => {
+            greeting + any(", ") + this["name"].clone()
+        });
+
+        assert_eq!(person.invoke("greet", params!["hello"]), any("hello, John"));
+        assert_eq!(person.invoke("none", params![]), Any::from(_null));
+        assert_eq!(person.invoke("name", params![]), Any::from(_null));
+        assert_eq!(any(1).invoke("greet", params![]), Any::from(_null));
+    }
+
+    #[test]
+    fn test_mutate_this() {
+        let mut counter = object! { count: 0 };
+        counter["inc"] = method!(this, n => {
+            this["count"] += n;
+            this["count"].clone()
+        });
+
+        assert_eq!(counter.invoke("inc", params![1]), any(1_i64));
+        assert_eq!(counter.invoke("inc", params![2]), any(3_i64));
+        assert_eq!(counter["count"], any(3_i64));
+    }
+
+    #[test]
+    fn test_add_property_in_method() {
+        let mut object = object! {};
+        object["init"] = method!(this => {
+            this["a"] = any(1);
+            this["b"] = any(2);
+            this["c"] = any(3);
+            Any::from(_null)
+        });
+
+        object.invoke("init", params![]);
+        assert_eq!(object.keys(), array!["init", "a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_method_in_prototype() {
+        let mut proto = object! {};
+        proto["get_name"] = method!(this => { this["name"].clone() });
+
+        let a = object! { name: "a" };
+        let b = object! { name: "b" };
+        a.set_prototype_of(proto.clone());
+        b.set_prototype_of(proto.clone());
+
+        // `this` is the receiver, not the prototype
+        assert_eq!(a.invoke("get_name", params![]), any("a"));
+        assert_eq!(b.invoke("get_name", params![]), any("b"));
+    }
+
+    #[test]
+    fn test_call_with_this() {
+        let get_x = method!(this => { this["x"].clone() });
+        let object = object! { x: 10 };
+
+        assert_eq!(get_x.call_with_this(object.clone(), params![]), any(10));
+        assert_eq!(get_x.call(params![]), Any::from(_null));
+    }
+
+    #[test]
+    fn test_bind() {
+        let get_x = method!(this => { this["x"].clone() });
+        let a = object! { x: "a" };
+        let b = object! { x: "b" };
+
+        let bound = get_x.bind(a);
+        assert_eq!(bound.call(params![]), any("a"));
+        // bound `this` cannot be overridden
+        assert_eq!(bound.call_with_this(b.clone(), params![]), any("a"));
+
+        let mut b = b;
+        b["get_x"] = bound;
+        assert_eq!(b.invoke("get_x", params![]), any("a"));
+    }
+
+    #[test]
+    fn test_function_ignores_this() {
+        let mut object = object! {};
+        object["add"] = function!(a, b => { a + b });
+
+        assert_eq!(object.invoke("add", params![1, 2]), any(3_i64));
+    }
+
+    #[test]
+    fn test_composite_keeps_this() {
+        let get_x = method!(this => { this["x"].clone() });
+        let double = function!(n => { n * any(2) });
+        let mut object = object! { x: 21 };
+        object["f"] = get_x >> double;
+
+        assert_eq!(object.invoke("f", params![]), any(42_i64));
+    }
+
+    #[test]
+    fn test_args_count() {
+        let f = method!(this, a, b => { a + b });
+        assert_eq!(f.to_function().args_count(), 2);
+    }
 }
 
 pub(crate) static I8: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<i8>());
@@ -2355,11 +3436,13 @@ pub(crate) static MAP: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Map>());
 pub(crate) static NULL: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Null>());
 pub(crate) static FUNCTION: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Function>());
 pub(crate) static PAIR: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Pair>());
+pub(crate) static OBJECT: LazyLock<TypeId> = LazyLock::new(|| TypeId::of::<Object>());
 
 /// value of Null type
 pub static null: LazyLock<Any> = LazyLock::new(|| Any::new(_null));
 static EMPTY_ARRAY: LazyLock<Array> = LazyLock::new(|| Array(vec![]));
 static EMPTY_MAP: LazyLock<Map> = LazyLock::new(|| Map(HashMap::new()));
+static EMPTY_OBJECT: LazyLock<Object> = LazyLock::new(Object::new);
 
 impl Add for Any {
     type Output = Self;
@@ -3302,6 +4385,10 @@ impl PartialEq for Any {
                 type_id if type_id == *BOOL => self.data.to_boolean() == other.data.to_boolean(),
                 type_id if type_id == *ARRAY => self.data.to_array() == other.data.to_array(),
                 type_id if type_id == *MAP => self.data.to_map() == other.data.to_map(),
+                type_id if type_id == *OBJECT => self
+                    .data
+                    .to_object_ref()
+                    .ptr_eq(other.data.to_object_ref()),
                 _ => self.data.to_string() == other.data.to_string(),
             }
         }
@@ -3383,6 +4470,7 @@ impl Hash for Any {
             type_id if type_id == *BOOL => self.data.to_boolean().hash(state),
             type_id if type_id == *ARRAY => self.data.to_array().0.hash(state),
             type_id if type_id == *MAP => self.data.to_string().hash(state),
+            type_id if type_id == *OBJECT => self.data.to_object_ref().as_ptr().hash(state),
             _ => self.data.to_string().hash(state),
         }
     }
@@ -3409,6 +4497,11 @@ where
             let map = self.data.to_map_ref();
 
             map.0.get(&key).unwrap_or(&null)
+        } else if self.type_id == *OBJECT {
+            self.data
+                .to_object_ref()
+                .get_ref(&key.to_str())
+                .unwrap_or(&null)
         } else {
             &null
         }
@@ -3444,6 +4537,8 @@ where
             }
 
             map.0.get_mut(&key).unwrap()
+        } else if self.type_id == *OBJECT {
+            self.data.to_object_ref().get_own_mut_or_insert(key.to_str())
         } else {
             unsafe {
                 let uninit: std::mem::MaybeUninit<Self::Output> = std::mem::MaybeUninit::uninit();
@@ -3492,6 +4587,13 @@ impl IntoIterator for Any {
         } else if self.type_id == *MAP {
             let map = self.data.to_map();
             Box::new(map.0.into_iter().map(|(k, v)| Any::from(Pair::new(k, v))))
+        } else if self.type_id == *OBJECT {
+            let entries = self.data.to_object_ref().own_entries();
+            Box::new(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| Any::from(Pair::new(k, v))),
+            )
         } else if self.type_id == *STRING || self.type_id == *STR {
             let iter = self
                 .data
@@ -3924,6 +5026,99 @@ macro_rules! map {
             )*
 
             anyrust::Any::from(anyrust::Map::from(temp_map))
+        }
+    };
+}
+
+/// Create a new object
+///
+/// Properties can be written as `key: value` (identifier key) or `key => value` (expression key).
+/// Keys are converted to strings, and the final return value is any.
+/**
+```rust
+use anyrust::*;
+
+let mut person = object!{
+    name: "John",
+    age: 20,
+};
+person["greet"] = function!(name => { any("hello, ") + name });
+
+let config = object!{ "max-size" => 100, 1 => "one" };
+
+assert_eq!(person["name"], any("John"));
+assert_eq!(config[1], any("one"));
+```
+*/
+#[macro_export]
+macro_rules! object {
+    ($($key:ident : $value:expr),* $(,)?) => {
+        {
+            let temp_object = anyrust::Object::new();
+            $(
+                temp_object.set(stringify!($key), anyrust::Any::from($value));
+            )*
+
+            anyrust::Any::from(temp_object)
+        }
+    };
+    ($($key:expr => $value:expr),* $(,)?) => {
+        {
+            let temp_object = anyrust::Object::new();
+            $(
+                temp_object.set(anyrust::Any::from($key), anyrust::Any::from($value));
+            )*
+
+            anyrust::Any::from(temp_object)
+        }
+    };
+}
+
+/// Create a new method
+///
+/// Same as `function!`, but the first identifier is bound to `this`,
+/// which is the object the method is invoked on. (See [`Any::invoke`])
+/// `this` is null when called with `call`.
+/**
+```rust
+use anyrust::*;
+
+let mut person = object!{ name: "John" };
+person["greet"] = method!(this, greeting => {
+    greeting + any(", ") + this["name"].clone()
+});
+
+assert_eq!(person.invoke("greet", params!["hello"]), any("hello, John"));
+```
+*/
+#[macro_export]
+macro_rules! method {
+    ($this:ident $(, $arg:ident)* => $body:block) => {
+        {
+            // for args_count
+            #[allow(unused_mut)]
+            let mut n = 0;
+
+            $(
+                #[allow(unused_variables)]
+                let $arg = 0;
+                n += 1;
+            )*
+
+            anyrust::Any::from(anyrust::Function::new_method(move |this, args| {
+                let _ = &args;
+                #[allow(unused_mut, unused_variables)]
+                let mut $this = this;
+                #[allow(unused_mut)]
+                let mut arg_index = 0;
+                $(
+                    #[allow(unused_mut)]
+                    let mut $arg = args[arg_index].clone();
+                    arg_index += 1;
+                )*
+                let _ = arg_index;
+                $body
+            }, n))
         }
     };
 }
